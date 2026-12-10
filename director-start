@@ -21,7 +21,7 @@ if [ -f "$SETTINGS_FILE" ]; then
         [[ $v =~ ^\"(.*)\"$ || $v =~ ^\'(.*)\'$ ]] && v=${BASH_REMATCH[1]}
         case $k in
             MC_VERSION|ACCOUNT|ACCOUNT_NAME|OFFLINE_NAME|OFFLINE_NAMES|GAMES|MODPACK|MODS|SHADERS|RESOURCEPACKS|UPDATE_MODS|\
-            DIRECTOR_URL|TUNNEL|SCREEN|GAME_MEMORY|RENDER_THREADS|IDLE_FPS|JOIN_SERVER) printf -v "$k" '%s' "$v"; export "$k" ;;
+            DIRECTOR_URL|TUNNEL|SCREEN|GAME_MEMORY|RENDER_THREADS|IDLE_FPS|JOIN_SERVER|SKIP_MODS) printf -v "$k" '%s' "$v"; export "$k" ;;
             *) printf '[director] director.env: unknown setting %s, ignored\n' "$k" ;;
         esac
     done < "$SETTINGS_FILE"
@@ -38,6 +38,10 @@ DEFAULT_MODS="flashback flashback-studio 3dskinlayers not-enough-animations wave
               euphoria-patches"
 MODS=${MODS-$DEFAULT_MODS}
 MODS=$(tr -s ' \t\n' ' ' <<<"$MODS" | sed 's/^ //; s/ $//')
+# Mods of the modpack to leave out, by the start of their jar's name (before the version). FastQuit by default: it
+# saves worlds in the background, and closing a Flashback replay could then hang the game for good.
+SKIP_MODS=${SKIP_MODS-fastquit}
+SKIP_MODS=$(tr -s ' \t\n' ' ' <<<"${SKIP_MODS,,}" | sed 's/^ //; s/ $//')
 # Packs that render on llvmpipe (tested). Photon needs more compute shared memory than llvmpipe has, and Noble asks
 # for more video memory than Iris sees, so neither works without a GPU.
 DEFAULT_SHADERS="complementary-reimagined complementary-unbound bsl-shaders solas-shader bliss-shader
@@ -115,6 +119,14 @@ safe_path() { [[ -n $1 && $1 != /* && $1 != *\\* && /$1/ != */../* && /$1/ != */
 drop() { safe_path "$1" && rm -f -- "${G:?}/${1:?}"; }
 in_list() { local x=$1; shift; for y in "$@"; do [ "$x" = "$y" ] && return 0; done; return 1; }
 sha_of() { sha512sum "$1" | cut -d' ' -f1; }
+# A modpack file that SKIP_MODS leaves out: a mod whose jar name starts with a listed name, then its version.
+skipped() {
+    local n=${1#mods/} w
+    [ "$n" != "$1" ] || return 1
+    for w in $SKIP_MODS; do [[ ${n,,} =~ ^"$w"[-_+]v?[0-9] ]] && return 0; done
+    return 1
+}
+leave_out() { [ -f "$G/$1" ] && drop "$1" && say "Left out the modpack's ${1#mods/} (SKIP_MODS)"; return 0; }
 
 # The modpack (.mrpack): the newest release for this game version. Each file comes from the sources the format
 # allows and is checked against its SHA-512; the pack's own settings (overrides) are copied over the game folder.
@@ -127,7 +139,7 @@ install_pack() {
     [ -n "$v" ] || { warn "The modpack $MODPACK has no Fabric version for Minecraft $MC_VERSION on Modrinth"; return 1; }
     id=$(jq -r .id <<<"$v")
     if [ "$(jq -r '.slug + " " + .version_id' "$PACK_STATE" 2>/dev/null)" = "$MODPACK $id" ] \
-        && [ -z "$(missing_files "$PACK_STATE")" ]; then
+        && [ -z "$(missing_files "$PACK_STATE")" ] && [ "$(jq -r '.skip // ""' "$PACK_STATE")" = "$SKIP_MODS" ]; then
         return 0
     fi
     say "Installing the modpack $MODPACK $(jq -r .version_number <<<"$v")"
@@ -146,6 +158,7 @@ install_pack() {
         if ! safe_path "$path" || [ -z "$url" ] || [ -z "$sha" ]; then
             warn "Skipped a modpack file with an unsafe path or source: $path"; continue
         fi
+        if skipped "$path"; then leave_out "$path"; continue; fi
         files+=("$path")
         [ -f "$G/$path" ] && [ "$(sha_of "$G/$path")" = "$sha" ] && continue
         mkdir -p "$(dirname "$G/$path")"
@@ -178,7 +191,7 @@ install_pack() {
         {slug: $slug, mc: $mc, version_id: $v.id, version_number: $v.version_number, name: ($i[0].name // $slug),
          loader: ($i[0].dependencies["fabric-loader"] // ""),
          projects: ([$i[0].files[].downloads[]? | (capture("^https://cdn\\.modrinth\\.com/data/(?<p>[A-Za-z0-9]+)/") | .p)?] | unique),
-         files: $ARGS.positional}' --args "${files[@]}" > "$PACK_STATE"
+         skip: $skip, files: $ARGS.positional}' --arg skip "$SKIP_MODS" --args "${files[@]}" > "$PACK_STATE"
     rm -rf -- "${dir:?}"
     say "Modpack $MODPACK $(jq -r .version_number <<<"$v"): ${#files[@]} files ($n downloaded)"
 }
@@ -270,13 +283,22 @@ say "Minecraft $MC_VERSION with Fabric. Modpack: ${MODPACK:-none}. More mods: ${
 say "Shader packs: ${SHADERS:-none}. Resource packs: ${RESOURCEPACKS:-none}."
 if [ -n "$MODPACK" ]; then
     if on "$UPDATE_MODS" || [ "$(jq -r '.slug + " " + .mc' "$PACK_STATE" 2>/dev/null)" != "$MODPACK $MC_VERSION" ] \
-        || [ -n "$(missing_files "$PACK_STATE")" ]; then
+        || [ -n "$(missing_files "$PACK_STATE")" ] || [ "$(jq -r '.skip // ""' "$PACK_STATE")" != "$SKIP_MODS" ]; then
         install_pack
     fi
 elif [ -f "$PACK_STATE" ]; then
     say "Removing the modpack's mods (no modpack set)"
     while IFS= read -r f; do drop "$f"; done < <(jq -r '.files[]?' "$PACK_STATE")
     rm -f -- "${PACK_STATE:?}"
+fi
+# SKIP_MODS on a modpack already installed: the jar goes, and so does its line in the modpack's file list, so it
+# isn't fetched again as missing. The list is kept in the state file: when it changes, the modpack is installed again
+# (above), which brings back what it no longer names.
+if [ -f "$PACK_STATE" ] && [ -n "$SKIP_MODS" ]; then
+    while IFS= read -r f; do skipped "$f" && leave_out "$f"; done < <(jq -r '.files[]?' "$PACK_STATE")
+    while IFS= read -r f; do skipped "$f" || printf '%s\n' "$f"; done < <(jq -r '.files[]?' "$PACK_STATE") \
+        | jq -R . | jq -s --slurpfile st "$PACK_STATE" --arg s "$SKIP_MODS" '$st[0] + {skip: $s, files: .}' > "$PACK_STATE.new" \
+        && mv "$PACK_STATE.new" "$PACK_STATE"
 fi
 if on "$UPDATE_MODS" || [ "$(jq -r '.key // empty' "$EXTRA_STATE" 2>/dev/null)" != "$(extras_key)" ] \
     || [ -n "$(missing_files "$EXTRA_STATE")" ]; then
