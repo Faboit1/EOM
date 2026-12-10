@@ -515,7 +515,8 @@ need=$(( GAMES * mem * 2 ))
 [ "$need" -le "${SERVER_MEMORY:-0}" ] || warn "$GAMES games with a ${mem} MB heap each want about $need MB; the server has ${SERVER_MEMORY:-?} MB"
 say "$GAMES games, screens $SCREEN, software OpenGL on $LP_NUM_THREADS threads ($(nproc) cores seen${lim:+, CPU limit $lim}), heap ${mem} MB each"
 STOP_FLAG=/home/container/.tmp/stopping
-rm -f "$STOP_FLAG"
+STARTED=/home/container/.tmp/games-started
+rm -f "$STOP_FLAG"; : > "$STARTED"
 SCREENS=() WATCHERS=() RUNNERS=()
 cleanup() {
     kill_tree "${WATCHERS[@]}" "${SCREENS[@]}"
@@ -529,6 +530,14 @@ run_game() {  # <k> <screen number>
     export DISPLAY=":$2"
     if [ "$k" -eq 1 ]; then set -- "${AUTH[@]}"; who=${aname:-$OFFLINE_NAME}
     else set -- -u "${NAMES[k]}"; who=${NAMES[k]}; fi
+    # Games 2, 3, ... share game 1's launcher folder: on a new server they wait until game 1 has downloaded the
+    # game and started it (its log is new), then start 30 s apart.
+    if [ "$k" -gt 1 ]; then
+        local waited=0
+        until [ "$G/logs/latest.log" -nt "$STARTED" ] || [ -f "$STOP_FLAG" ] || [ "$waited" -ge 1200 ]; do
+            sleep 2; waited=$(( waited + 2 ))
+        done
+    fi
     sleep $(( (k - 1) * 30 ))
     while [ ! -f "$STOP_FLAG" ]; do
         say "[$k] Starting Minecraft $MC_VERSION as $who on screen $DISPLAY (folder ${dir##*/})"
