@@ -479,8 +479,10 @@ export LP_NUM_THREADS=$RENDER_THREADS
 watch_tunnel() {  # <game folder> <link file> [console prefix]
     local dir=$1 file=$2 pre=${3:-} line addr key
     mkdir -p "$dir/logs"
+    # -a: the log can hold NUL bytes (team names in a replay), and from the first one grep would take the stream for
+    # binary and print no more lines, so a restarted game's address would never reach the link file.
     tail -n 0 -F "$dir/logs/latest.log" 2>/dev/null \
-        | grep --line-buffered -oE 'Remote address (ready|changed)[^:]*: https://[A-Za-z0-9.-]+' \
+        | grep -a --line-buffered -oE 'Remote address (ready|changed)[^:]*: https://[A-Za-z0-9.-]+' \
         | while read -r line; do
             addr=${line##* }
             key=$(jq -r '.token // empty' "$dir/config/mcp-director.json" 2>/dev/null)
