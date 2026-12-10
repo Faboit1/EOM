@@ -1,0 +1,574 @@
+#!/bin/bash
+# Startup of the MCP Director client egg (see README.md). Run by the Pterodactyl entrypoint in /home/container:
+#   1. fetches what is missing from Modrinth: a modpack, more mods, shader packs and resource packs (Minecraft and
+#      Fabric come at launch);
+#   2. picks the player: an offline name (default) or a Microsoft account signed in once with a console code;
+#   3. starts a virtual screen and runs the game with MCP Director, which opens its tunnel (with GAMES above 1:
+#      several games, each with its own folder, player, screen, key and link);
+#   4. writes the tunnel's full link (with the mod's key) to remote-url.txt, never to the console.
+set -uo pipefail
+cd /home/container || exit 1
+
+# Settings file: KEY=value lines in /home/container/director.env win over the panel's variables. It lets a server's
+# owner change any setting below from the File Manager, including ones an older imported egg doesn't have yet.
+SETTINGS_FILE=/home/container/director.env
+if [ -f "$SETTINGS_FILE" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=${line%$'\r'}
+        [[ $line =~ ^[[:space:]]*([A-Z_]+)[[:space:]]*=(.*)$ ]] || continue
+        k=${BASH_REMATCH[1]} v=${BASH_REMATCH[2]}
+        v=${v#"${v%%[![:space:]]*}"}; v=${v%"${v##*[![:space:]]}"}
+        [[ $v =~ ^\"(.*)\"$ || $v =~ ^\'(.*)\'$ ]] && v=${BASH_REMATCH[1]}
+        case $k in
+            MC_VERSION|ACCOUNT|ACCOUNT_NAME|OFFLINE_NAME|OFFLINE_NAMES|GAMES|MODPACK|MODS|SHADERS|RESOURCEPACKS|UPDATE_MODS|\
+            DIRECTOR_URL|TUNNEL|SCREEN|GAME_MEMORY|RENDER_THREADS|IDLE_FPS|JOIN_SERVER) printf -v "$k" '%s' "$v"; export "$k" ;;
+            *) printf '[director] director.env: unknown setting %s, ignored\n' "$k" ;;
+        esac
+    done < "$SETTINGS_FILE"
+fi
+
+MC_VERSION=${MC_VERSION:-26.2}
+ACCOUNT=${ACCOUNT:-offline}                # offline | microsoft
+ACCOUNT_NAME=${ACCOUNT_NAME:-}             # which signed-in account (username or UUID); empty = the first one
+OFFLINE_NAME=${OFFLINE_NAME:-Director}
+MODPACK=${MODPACK-fabulously-optimized}    # a Modrinth modpack (slug); empty = none
+# More mods from Modrinth (slugs), on top of the modpack: Flashback and Studio, then looks for filming (3D skin layers,
+# player animations, moving capes, falling leaves, ambient particles, more Complementary shader options).
+DEFAULT_MODS="flashback flashback-studio 3dskinlayers not-enough-animations wavey-capes fallingleaves visuality
+              euphoria-patches"
+MODS=${MODS-$DEFAULT_MODS}
+MODS=$(tr -s ' \t\n' ' ' <<<"$MODS" | sed 's/^ //; s/ $//')
+# Packs that render on llvmpipe (tested). Photon needs more compute shared memory than llvmpipe has, and Noble asks
+# for more video memory than Iris sees, so neither works without a GPU.
+DEFAULT_SHADERS="complementary-reimagined complementary-unbound bsl-shaders solas-shader bliss-shader
+                 makeup-ultra-fast-shaders miniature-shader super-duper-vanilla i-like-vanilla"
+SHADERS=${SHADERS-${SHADER-$DEFAULT_SHADERS}}  # shader packs from Modrinth (slugs); empty = none
+SHADERS=$(tr -s ' \t\n' ' ' <<<"$SHADERS" | sed 's/^ //; s/ $//')
+RESOURCEPACKS=${RESOURCEPACKS-fresh-animations fa-player-extension}  # resource packs from Modrinth; on at first start
+RESOURCEPACKS=$(tr -s ' \t\n' ' ' <<<"$RESOURCEPACKS" | sed 's/^ //; s/ $//')
+UPDATE_MODS=${UPDATE_MODS:-0}              # 1 = move the modpack, mods and packs to their newest versions
+DIRECTOR_URL=${DIRECTOR_URL:-}             # optional direct link to the MCP Director jar
+TUNNEL=${TUNNEL:-1}                        # 1 = open the remote address when the game starts
+SCREEN=${SCREEN:-1280x720}
+GAME_MEMORY=${GAME_MEMORY:-0}              # MB for the game's heap; 0 = half of the server's memory
+RENDER_THREADS=${RENDER_THREADS:-0}        # CPU threads for software rendering; 0 = the server's CPU limit
+IDLE_FPS=${IDLE_FPS:-4}                    # frame-rate cap while nobody uses the game (0 = off): frees the CPU
+JOIN_SERVER=${JOIN_SERVER:-}               # optional host[:port] to join on start
+GAMES=${GAMES:-1}                          # games this server runs, each with its own player, screen, key and link
+OFFLINE_NAMES=${OFFLINE_NAMES:-}           # offline names for games 2, 3, ... (space-separated); default <name>2, ...
+[[ "$GAMES" =~ ^[1-8]$ ]] || GAMES=1
+
+L=/home/container/launcher                 # versions, libraries, assets, the sign-in
+G=/home/container/game                     # mods, config, shader packs, Flashback replays, logs
+URL_FILE=/home/container/remote-url.txt
+STATE=$L/egg-state                         # what the modpack and the extra mods installed
+PACK_STATE=$STATE/modpack.json
+EXTRA_STATE=$STATE/extra-mods.json
+SHADER_STATE=$STATE/shaders.json
+RP_STATE=$STATE/resourcepacks.json
+UA="mcp-director-egg (github.com/Faboit1/TheClaudeVideoEditor)"
+
+on() { case "${1,,}" in 1|true|yes|on) return 0 ;; *) return 1 ;; esac; }
+say() { printf '\033[1;36m[director]\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m[director]\033[0m %s\n' "$*"; }
+pmc() { portablemc --main-dir "$L" "$@"; }
+
+mkdir -p "$L" "$STATE" "$G/mods" "$G/shaderpacks" "$G/config" /home/container/.tmp
+rm -f "$URL_FILE"
+
+# ------------------------------------------------------------------------------------------------ Modrinth
+API=https://api.modrinth.com/v2
+mr() { curl -fsS -m 30 -A "$UA" "$API/$1"; }
+
+# newest <slug> <loader> <game version or "">: the newest version (releases first) as JSON, or nothing.
+newest() {
+    local q="loaders=%5B%22$2%22%5D"
+    [ -n "$3" ] && q="$q&game_versions=%5B%22$3%22%5D"
+    mr "project/$1/version?$q" | jq -c '([.[] | select(.version_type == "release")] + .) | first // empty'
+}
+
+# install <version JSON> <folder> <name for messages>: its primary file, checked against its SHA-512. The file it
+# replaces is remembered in <folder>/.<project id>.managed.
+install() {
+    local v=$1 dir=$2 what=$3 url name sha mark old
+    IFS=$'\t' read -r url name sha < <(jq -r '((.files[] | select(.primary)) // .files[0]) | [.url, .filename, .hashes.sha512] | @tsv' <<<"$v")
+    mark="$dir/.$(jq -r .project_id <<<"$v").managed"
+    old=$(cat "$mark" 2>/dev/null || true)
+    [ "$name" = "$old" ] && [ -f "$dir/$name" ] && return 0
+    say "Downloading $name ($what)"
+    if ! curl -fsSL -m 300 -A "$UA" -o "$dir/$name.part" "$url"; then
+        warn "Download of $name failed"; rm -f -- "${dir:?}/${name:?}.part"; return 1
+    fi
+    if [ "$(sha512sum "$dir/$name.part" | cut -d' ' -f1)" != "$sha" ]; then
+        warn "$name doesn't match its checksum: not installed"; rm -f -- "${dir:?}/${name:?}.part"; return 1
+    fi
+    mv "$dir/$name.part" "$dir/$name"
+    [ -n "$old" ] && [ "$old" != "$name" ] && rm -f -- "${dir:?}/${old:?}"
+    printf '%s' "$name" > "$mark"
+}
+
+# The files a state file lists that aren't on disk (none = all there).
+missing_files() { jq -r '.files[]?' "$1" 2>/dev/null | while IFS= read -r f; do [ -f "$G/$f" ] || echo "$f"; done; }
+# A path from a modpack that stays inside the game folder.
+safe_path() { [[ -n $1 && $1 != /* && $1 != *\\* && /$1/ != */../* && /$1/ != */./* && $1 =~ ^[[:print:]]+$ ]]; }
+# Delete a file in the game folder named by a modpack or mod list (only when its path is safe).
+drop() { safe_path "$1" && rm -f -- "${G:?}/${1:?}"; }
+in_list() { local x=$1; shift; for y in "$@"; do [ "$x" = "$y" ] && return 0; done; return 1; }
+sha_of() { sha512sum "$1" | cut -d' ' -f1; }
+
+# The modpack (.mrpack): the newest release for this game version. Each file comes from the sources the format
+# allows and is checked against its SHA-512; the pack's own settings (overrides) are copied over the game folder.
+# Files of the version it replaces that the new one no longer has are removed. Touches the network only when the
+# pack is missing or incomplete, or UPDATE_MODS=1.
+install_pack() {
+    local v id url sha dir idx packmc path size part failed=0 n=0
+    local -a files=()
+    v=$(newest "$MODPACK" fabric "$MC_VERSION") || { warn "Couldn't reach Modrinth for the modpack $MODPACK"; return 1; }
+    [ -n "$v" ] || { warn "The modpack $MODPACK has no Fabric version for Minecraft $MC_VERSION on Modrinth"; return 1; }
+    id=$(jq -r .id <<<"$v")
+    if [ "$(jq -r '.slug + " " + .version_id' "$PACK_STATE" 2>/dev/null)" = "$MODPACK $id" ] \
+        && [ -z "$(missing_files "$PACK_STATE")" ]; then
+        return 0
+    fi
+    say "Installing the modpack $MODPACK $(jq -r .version_number <<<"$v")"
+    dir=${STATE:?}/pack
+    rm -rf -- "${dir:?}"; mkdir -p "$dir"
+    IFS=$'\t' read -r url sha < <(jq -r '((.files[] | select(.primary)) // .files[0]) | [.url, .hashes.sha512] | @tsv' <<<"$v")
+    curl -fsSL -m 300 -A "$UA" -o "$dir/pack.mrpack" "$url" || { warn "Download of the modpack failed"; return 1; }
+    [ "$(sha_of "$dir/pack.mrpack")" = "$sha" ] || { warn "The modpack doesn't match its checksum"; return 1; }
+    unzip -q -o "$dir/pack.mrpack" -d "$dir/x" >/dev/null 2>&1
+    idx=$dir/x/modrinth.index.json
+    jq -e '.files | type == "array"' "$idx" >/dev/null 2>&1 || { warn "The modpack has no file list"; return 1; }
+    packmc=$(jq -r '.dependencies.minecraft // empty' "$idx")
+    [ "$packmc" = "$MC_VERSION" ] || warn "The modpack is made for Minecraft $packmc, not $MC_VERSION"
+
+    while IFS=$'\t' read -r path url sha size; do
+        if ! safe_path "$path" || [ -z "$url" ] || [ -z "$sha" ]; then
+            warn "Skipped a modpack file with an unsafe path or source: $path"; continue
+        fi
+        files+=("$path")
+        [ -f "$G/$path" ] && [ "$(sha_of "$G/$path")" = "$sha" ] && continue
+        mkdir -p "$(dirname "$G/$path")"
+        part="$path.part"
+        if curl -fsSL -m 300 -A "$UA" -o "$G/$part" "$url" && [ "$(sha_of "$G/$part")" = "$sha" ]; then
+            mv "$G/$part" "$G/$path"; n=$((n + 1))
+        else
+            drop "$part"; warn "Couldn't get $path"; failed=1
+        fi
+    done < <(jq -r '.files[] | select((.env.client // "required") != "unsupported")
+        | [.path,
+           ([.downloads[]? | select(test("^https://(cdn\\.modrinth\\.com|github\\.com|raw\\.githubusercontent\\.com|gitlab\\.com)/"))] | first // ""),
+           (.hashes.sha512 // ""), (.fileSize // 0)] | @tsv' "$idx")
+
+    # The pack's settings, never as links.
+    find "$dir/x" -type l -delete
+    for o in overrides client-overrides; do
+        [ -d "$dir/x/$o" ] && cp -R "$dir/x/$o/." "$G/"
+    done
+    # Files of the previous version that this one doesn't have.
+    if [ -f "$PACK_STATE" ]; then
+        while IFS= read -r f; do
+            in_list "$f" "${files[@]}" || drop "$f"
+        done < <(jq -r '.files[]?' "$PACK_STATE")
+    fi
+    if [ "$failed" != 0 ]; then
+        rm -f -- "${PACK_STATE:?}"; warn "The modpack isn't complete. Restart to try again."; return 1
+    fi
+    jq -n --arg slug "$MODPACK" --arg mc "$MC_VERSION" --argjson v "$v" --slurpfile i "$idx" '
+        {slug: $slug, mc: $mc, version_id: $v.id, version_number: $v.version_number, name: ($i[0].name // $slug),
+         loader: ($i[0].dependencies["fabric-loader"] // ""),
+         projects: ([$i[0].files[].downloads[]? | (capture("^https://cdn\\.modrinth\\.com/data/(?<p>[A-Za-z0-9]+)/") | .p)?] | unique),
+         files: $ARGS.positional}' --args "${files[@]}" > "$PACK_STATE"
+    rm -rf -- "${dir:?}"
+    say "Modpack $MODPACK $(jq -r .version_number <<<"$v"): ${#files[@]} files ($n downloaded)"
+}
+
+# A list of packs (SHADERS, RESOURCEPACKS): each slug's newest release tagged for this game version (or the newest at
+# all when none is), checked against its SHA-512. Files the list no longer has are removed.
+#   install_list <what> <slugs> <Modrinth loader> <folder under game/> <state file>
+# Touches the network only when the list or the game version changed, a file is missing, or UPDATE_MODS=1.
+list_current() { [ "$(jq -r '.key // empty' "$2" 2>/dev/null)" = "$1|$MC_VERSION" ] && [ -z "$(missing_files "$2")" ]; }
+install_list() {
+    local what=$1 slugs=$2 loader=$3 sub=$4 state=$5 s v name failed=0
+    local -a list=() files=()
+    read -ra list <<<"$slugs"
+    mkdir -p "$G/$sub"
+    for s in "${list[@]}"; do
+        v=$(newest "$s" "$loader" "$MC_VERSION") || { warn "Couldn't reach Modrinth for $s"; failed=1; continue; }
+        [ -n "$v" ] || v=$(newest "$s" "$loader" "") || { warn "Couldn't reach Modrinth for $s"; failed=1; continue; }
+        if [ -z "$v" ]; then warn "No $what $s on Modrinth: skipped"; continue; fi
+        name=$(jq -r '((.files[] | select(.primary)) // .files[0]).filename' <<<"$v")
+        if install "$v" "$G/$sub" "$s $(jq -r .version_number <<<"$v")"; then
+            files+=("$sub/$name")
+        else
+            failed=1
+        fi
+    done
+    if [ -f "$state" ]; then
+        while IFS= read -r f; do
+            in_list "$f" "${files[@]}" || drop "$f"
+        done < <(jq -r '.files[]?' "$state")
+    fi
+    if [ "$failed" != 0 ]; then rm -f -- "${state:?}"; return 1; fi
+    jq -n --arg key "$slugs|$MC_VERSION" '{key: $key, files: $ARGS.positional}' --args "${files[@]}" > "$state"
+}
+
+# More mods (MODS): the newest release of each for this game version, plus the mods they require, except what the
+# modpack already has. A mod's exact-version pin on another is respected (Iris pins the Sodium it works with).
+# Touches the network only when the list, the game version or the modpack changed, a file is missing, or
+# UPDATE_MODS=1.
+extras_key() { printf '%s|%s|%s' "$MODS" "$MC_VERSION" "$(jq -r '.version_id // ""' "$PACK_STATE" 2>/dev/null)"; }
+install_mods() {
+    local -A ver=() pin=() packed=() label=() by=()
+    local -a queue=() files=()
+    local s v pid id dp di name what failed=0
+    read -ra queue <<<"$MODS"
+    for pid in $(jq -r '.projects[]?' "$PACK_STATE" 2>/dev/null); do packed[$pid]=1; done
+    while [ ${#queue[@]} -gt 0 ]; do
+        s=${queue[0]}; queue=("${queue[@]:1}")
+        [ -n "${ver[$s]:-}" ] && continue
+        v=$(newest "$s" fabric "$MC_VERSION") || { warn "Couldn't reach Modrinth for $s"; return 1; }
+        if [ -z "$v" ]; then warn "$s has no Fabric version for Minecraft $MC_VERSION on Modrinth: skipped"; continue; fi
+        pid=$(jq -r .project_id <<<"$v")
+        [ -n "${ver[$pid]:-}" ] && continue
+        if [ -n "${packed[$pid]:-}" ]; then say "$s comes with the modpack"; continue; fi
+        ver[$pid]=$v; label[$pid]=${by[$s]:+for ${by[$s]}: }$s
+        while IFS=$'\t' read -r dp di; do
+            [ -n "$di" ] && pin[$dp]=$di
+            if [ -z "${ver[$dp]:-}" ] && [ -z "${packed[$dp]:-}" ]; then queue+=("$dp"); by[$dp]=${by[$dp]:-$s}; fi
+        done < <(jq -r '.dependencies[]? | select(.dependency_type == "required" and .project_id != null)
+                        | [.project_id, (.version_id // "")] | @tsv' <<<"$v")
+    done
+    for pid in "${!ver[@]}"; do
+        id=${pin[$pid]:-}
+        if [ -n "$id" ] && [ "$id" != "$(jq -r .id <<<"${ver[$pid]}")" ]; then
+            v=$(mr "version/$id") && ver[$pid]=$v
+        fi
+        name=$(jq -r '((.files[] | select(.primary)) // .files[0]).filename' <<<"${ver[$pid]}")
+        what=${label[$pid]}
+        if [ "${what##*: }" = "$pid" ]; then what="required ${what%: *}"; fi
+        what="$what $(jq -r .version_number <<<"${ver[$pid]}")"
+        if install "${ver[$pid]}" "$G/mods" "$what"; then
+            files+=("mods/$name")
+        else
+            failed=1
+        fi
+    done
+    # Mods this list installed before and no longer has (unless the modpack has the same file).
+    if [ -f "$EXTRA_STATE" ]; then
+        while IFS= read -r f; do
+            in_list "$f" "${files[@]}" && continue
+            jq -e --arg f "$f" '.files | index($f)' "$PACK_STATE" >/dev/null 2>&1 && continue
+            drop "$f"
+        done < <(jq -r '.files[]?' "$EXTRA_STATE")
+    fi
+    if [ "$failed" != 0 ]; then rm -f -- "${EXTRA_STATE:?}"; return 1; fi
+    jq -n --arg key "$(extras_key)" '{key: $key, files: $ARGS.positional}' --args "${files[@]}" > "$EXTRA_STATE"
+}
+
+say "Minecraft $MC_VERSION with Fabric. Modpack: ${MODPACK:-none}. More mods: ${MODS:-none}."
+say "Shader packs: ${SHADERS:-none}. Resource packs: ${RESOURCEPACKS:-none}."
+if [ -n "$MODPACK" ]; then
+    if on "$UPDATE_MODS" || [ "$(jq -r '.slug + " " + .mc' "$PACK_STATE" 2>/dev/null)" != "$MODPACK $MC_VERSION" ] \
+        || [ -n "$(missing_files "$PACK_STATE")" ]; then
+        install_pack
+    fi
+elif [ -f "$PACK_STATE" ]; then
+    say "Removing the modpack's mods (no modpack set)"
+    while IFS= read -r f; do drop "$f"; done < <(jq -r '.files[]?' "$PACK_STATE")
+    rm -f -- "${PACK_STATE:?}"
+fi
+if on "$UPDATE_MODS" || [ "$(jq -r '.key // empty' "$EXTRA_STATE" 2>/dev/null)" != "$(extras_key)" ] \
+    || [ -n "$(missing_files "$EXTRA_STATE")" ]; then
+    install_mods || warn "Some mods couldn't be installed. Restart to try again."
+fi
+# Shader packs are installed, not turned on: Iris starts with shaders off, and the assistant picks one per shot.
+if on "$UPDATE_MODS" || ! list_current "$SHADERS" "$SHADER_STATE"; then
+    install_list "shader pack" "$SHADERS" iris shaderpacks "$SHADER_STATE" \
+        || warn "Some shader packs couldn't be installed. Restart to try again."
+fi
+if on "$UPDATE_MODS" || ! list_current "$RESOURCEPACKS" "$RP_STATE"; then
+    install_list "resource pack" "$RESOURCEPACKS" minecraft resourcepacks "$RP_STATE" \
+        || warn "Some resource packs couldn't be installed. Restart to try again."
+fi
+
+# ------------------------------------------------------------------------------------------------ MCP Director
+if ! ls "$G"/mods/mcp-director-*.jar >/dev/null 2>&1; then
+    if [ -n "$DIRECTOR_URL" ]; then
+        say "Downloading MCP Director"
+        curl -fsSL -m 120 -A "$UA" -o "$G/mods/mcp-director.jar.part" "$DIRECTOR_URL" \
+            && mv "$G/mods/mcp-director.jar.part" "$G/mods/mcp-director-download.jar" \
+            || { rm -f "$G/mods/mcp-director.jar.part"; warn "MCP Director download failed"; }
+    fi
+fi
+if ! ls "$G"/mods/mcp-director-*.jar >/dev/null 2>&1; then
+    warn "MCP Director isn't installed. Upload mcp-director-<version>+mc$MC_VERSION.jar into game/mods"
+    warn "with the File Manager, then restart. The game starts without it until then."
+fi
+
+# The mod's settings: open the remote address on start, and the idle frame-rate cap. Its key (token) is made by the
+# mod on first start.
+[[ "$IDLE_FPS" =~ ^[0-9]+$ ]] || IDLE_FPS=4
+TUNNEL_ON=$(on "$TUNNEL" && echo true || echo false)
+mod_settings() {  # <mcp-director.json> [jq filter applied first]
+    local f=$1 tmp
+    [ -s "$f" ] || echo '{}' > "$f"
+    if tmp=$(jq --argjson on "$TUNNEL_ON" --argjson idle "$IDLE_FPS" "${2:-.} | .tunnelAutoStart = \$on | .idleFps = \$idle" "$f"); then
+        printf '%s\n' "$tmp" > "$f"
+    fi
+}
+cfg="$G/config/mcp-director.json"
+mod_settings "$cfg"
+
+# Game options on first start: the modpack's defaults when it has them, then ours on top: nothing that waits for a
+# person, no sound, and a light idle load.
+if [ ! -f "$G/options.txt" ]; then
+    if [ -f "$G/config/modpack_defaults/options.txt" ]; then cp "$G/config/modpack_defaults/options.txt" "$G/options.txt"
+    else : > "$G/options.txt"; fi
+    while IFS= read -r kv; do
+        grep -v "^${kv%%:*}:" "$G/options.txt" > "$G/options.txt.new"; printf '%s\n' "$kv" >> "$G/options.txt.new"
+        mv "$G/options.txt.new" "$G/options.txt"
+    done <<'EOF'
+pauseOnLostFocus:false
+onboardAccessibility:false
+skipMultiplayerWarning:true
+joinedFirstServer:true
+tutorialStep:none
+narrator:0
+fullscreen:false
+maxFps:30
+renderDistance:12
+simulationDistance:8
+soundCategory_master:0.0
+EOF
+    packs=$(jq -c '[.files[]? | "file/" + ltrimstr("resourcepacks/")]' "$RP_STATE" 2>/dev/null)
+    if [ -n "$packs" ] && [ "$packs" != "[]" ]; then
+        cur=$(sed -n 's/^resourcePacks://p' "$G/options.txt" | head -1)
+        new=$(jq -c --argjson add "$packs" '(. // ["vanilla"]) as $c | reduce $add[] as $p ($c; if index([$p]) then . else . + [$p] end)' \
+            <<<"${cur:-null}" 2>/dev/null) || new=""
+        if [ -n "$new" ]; then
+            grep -v '^resourcePacks:' "$G/options.txt" > "$G/options.txt.new"; printf 'resourcePacks:%s\n' "$new" >> "$G/options.txt.new"
+            mv "$G/options.txt.new" "$G/options.txt"
+        fi
+    fi
+fi
+
+# ------------------------------------------------------------------------------------------------ sign-in
+AUTH=()
+if [ "$ACCOUNT" = offline ]; then
+    AUTH=(-u "$OFFLINE_NAME")
+    say "Offline account $OFFLINE_NAME (only for servers in offline mode)"
+else
+    accounts() { pmc --output machine auth list 2>/dev/null | awk -F'\t' '$1 == "row" && $2 != "username" {print $2 "\t" $3}'; }
+    if [ -z "$(accounts)" ]; then
+        say "Sign in the Minecraft account (once): open the link below and enter the code."
+        pmc --output machine auth login 2>&1 | while IFS=$'\t' read -r kind a b _; do
+            case $kind in
+                auth_device_code) say "    Go to $a and enter the code $b" ;;
+                auth_wait) say "    Waiting for you to sign in..." ;;
+                *error*|*fail*) warn "    $kind $a" ;;
+            esac
+        done
+    fi
+    acct=$(accounts | awk -F'\t' -v w="$ACCOUNT_NAME" 'w == "" || $1 == w || $2 == w {print; exit}')
+    if [ -z "$acct" ]; then
+        warn "No signed-in Microsoft account${ACCOUNT_NAME:+ named $ACCOUNT_NAME}. Restart to try again."
+        exit 1
+    fi
+    IFS=$'\t' read -r aname auuid <<<"$acct"
+    say "Signed in as $aname"
+    AUTH=(-a -i "$auuid")
+fi
+
+# ------------------------------------------------------------------------------------------------ more games
+# With GAMES above 1, game k (2, 3, ...) gets its own folder game-k: its own player, settings, mod key, port, world
+# data, replays and logs. The mods and resource packs are game's own (links), and so are the shader packs (one link
+# per pack, so each game keeps its own shader options).
+game_dir() { if [ "$1" -eq 1 ]; then echo "$G"; else echo "/home/container/game-$1"; fi; }
+url_file() { if [ "$1" -eq 1 ]; then echo "$URL_FILE"; else echo "/home/container/remote-url-$1.txt"; fi; }
+read -ra EXTRA_NAMES <<<"${OFFLINE_NAMES//,/ }"
+NAMES=()
+base_port=$(jq -r '.port // 25599' "$cfg" 2>/dev/null); [[ "$base_port" =~ ^[0-9]+$ ]] || base_port=25599
+for k in $(seq 2 "$GAMES"); do
+    D=$(game_dir "$k")
+    rm -f "$(url_file "$k")"
+    mkdir -p "$D/config" "$D/shaderpacks" "$D/logs" "$G/resourcepacks"
+    for x in mods resourcepacks; do [ -e "$D/$x" ] || [ -L "$D/$x" ] || ln -s "../game/$x" "$D/$x"; done
+    for f in "$D"/shaderpacks/*; do [ -L "$f" ] && [ ! -e "$f" ] && rm -f "$f"; done
+    for f in "$G"/shaderpacks/*; do
+        [ -e "$f" ] || continue
+        case $f in *.txt) continue ;; esac
+        [ -e "$D/shaderpacks/${f##*/}" ] || ln -s "../../game/shaderpacks/${f##*/}" "$D/shaderpacks/${f##*/}"
+    done
+    # Settings of the other mods: game's, copied once per file (later changes in game-k stay).
+    cp -rn "$G/config/." "$D/config/" 2>/dev/null
+    for f in options.txt servers.dat; do [ -f "$D/$f" ] || [ ! -f "$G/$f" ] || cp "$G/$f" "$D/$f"; done
+    # MCP Director: game's settings without its key, tunnel and relay (each game makes its own), on its own port.
+    if [ ! -f "$D/config/.director-made" ]; then
+        jq 'del(.token, .tunnelToken, .tunnelHostname, .tunnelMode, .relayUrl, .relayToken)' "$cfg" > "$D/config/mcp-director.json"
+        : > "$D/config/.director-made"
+    fi
+    mod_settings "$D/config/mcp-director.json" ".port = $((base_port + k - 1))"
+    name=${EXTRA_NAMES[$((k - 2))]:-${OFFLINE_NAME}$k}
+    [[ $name =~ ^[A-Za-z0-9_]{3,16}$ ]] || warn "Game $k: \"$name\" isn't a valid player name (3-16 letters, digits, _)"
+    NAMES[k]=$name
+done
+
+# ------------------------------------------------------------------------------------------------ screen
+# start_screen: a virtual screen on :99, or the next free number; sets SCREEN_D and SCREEN_PID. Each Pterodactyl
+# server has its own network, so :99 is free there unless this server runs several games, but containers sharing one
+# network (docker --network host) also share X's socket names.
+start_screen() {
+    local d pid
+    for d in $(seq 99 130); do
+        if [ -f "/tmp/.X$d-lock" ]; then
+            pid=$(tr -dc 0-9 <"/tmp/.X$d-lock")
+            [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && continue          # a screen of this server
+            rm -f "/tmp/.X$d-lock" "/tmp/.X11-unix/X$d"                       # left by an earlier run
+        fi
+        Xvfb ":$d" -screen 0 "${SCREEN}x24" -nolisten tcp -ac >/home/container/.tmp/xvfb.log 2>&1 &
+        pid=$!
+        for _ in $(seq 1 50); do [ -e "/tmp/.X11-unix/X$d" ] || ! kill -0 "$pid" 2>/dev/null && break; sleep 0.1; done
+        if kill -0 "$pid" 2>/dev/null; then SCREEN_D=$d SCREEN_PID=$pid; return 0; fi
+    done
+    warn "The virtual screen didn't start:"; tail -5 /home/container/.tmp/xvfb.log
+    return 1
+}
+export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe ALSOFT_DRIVERS=null
+# llvmpipe starts one thread per core it sees, and in a container it sees every core of the host. With a CPU limit
+# (the panel's CPU %), more threads than the limit only fight over it, so use the limit when there is one. Several
+# games each get all of them: one that renders uses them, the others wait at their idle frame-rate.
+cpu_limit() {
+    local q p
+    if read -r q p 2>/dev/null </sys/fs/cgroup/cpu.max; then :                        # cgroup v2: "800000 100000"
+    else q=$(cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us 2>/dev/null); p=$(cat /sys/fs/cgroup/cpu/cpu.cfs_period_us 2>/dev/null)
+    fi
+    [[ "$q" =~ ^[0-9]+$ && "$p" =~ ^[0-9]+$ && "$p" -gt 0 ]] && echo $(( (q + p - 1) / p ))
+}
+if ! [ "$RENDER_THREADS" -gt 0 ] 2>/dev/null; then
+    RENDER_THREADS=$(nproc)
+    lim=$(cpu_limit) && [ "$lim" -lt "$RENDER_THREADS" ] && RENDER_THREADS=$lim
+fi
+export LP_NUM_THREADS=$RENDER_THREADS
+
+# ------------------------------------------------------------------------------------------------ remote address
+# The mod logs "Remote address ready: https://..." (no key). Put the full link, with the key from its settings,
+# into the game's link file (owner-only); the console only says that it's there.
+watch_tunnel() {  # <game folder> <link file> [console prefix]
+    local dir=$1 file=$2 pre=${3:-} line addr key
+    mkdir -p "$dir/logs"
+    tail -n 0 -F "$dir/logs/latest.log" 2>/dev/null \
+        | grep --line-buffered -oE 'Remote address (ready|changed)[^:]*: https://[A-Za-z0-9.-]+' \
+        | while read -r line; do
+            addr=${line##* }
+            key=$(jq -r '.token // empty' "$dir/config/mcp-director.json" 2>/dev/null)
+            [ -n "$key" ] || continue
+            (umask 077; printf '%s/mcp?token=%s\n' "$addr" "$key" > "$file")
+            say "${pre}Remote address ready: $addr (the full link, with its key, is in ${file##*/})"
+        done
+}
+# kill_tree <pid>...: the processes and everything they started.
+tree() { local c; for c in $(pgrep -P "$1" 2>/dev/null); do tree "$c"; done; echo "$1"; }
+kill_tree() { local p all=(); for p in "$@"; do all+=($(tree "$p")); done; [ ${#all[@]} -gt 0 ] && kill "${all[@]}" 2>/dev/null; }
+
+# ------------------------------------------------------------------------------------------------ the game
+mem=$GAME_MEMORY
+if [ "$mem" -le 0 ] 2>/dev/null; then
+    mem=$(( ${SERVER_MEMORY:-4096} / 2 / GAMES ))
+    [ "$mem" -lt 2048 ] && mem=2048
+fi
+JOIN=()
+if [ -n "$JOIN_SERVER" ]; then
+    JOIN=(--join-server "${JOIN_SERVER%%:*}")
+    [[ $JOIN_SERVER == *:* ]] && JOIN+=(--join-server-port "${JOIN_SERVER##*:}")
+fi
+# The modpack's Fabric loader version when it names one; otherwise the newest.
+LOADER=$( [ -n "$MODPACK" ] && jq -r '.loader // empty' "$PACK_STATE" 2>/dev/null )
+game() {  # <game folder> <sign-in arguments>...: runs Minecraft once
+    local dir=$1; shift
+    pmc start "fabric:$MC_VERSION${LOADER:+:$LOADER}" --mc-dir "$dir" "$@" "${JOIN[@]}" \
+        --jvm "${JAVA_HOME:-/opt/java/openjdk}/bin/java" \
+        --jvm-arg="-Xms512M,-Xmx${mem}M,-Djava.io.tmpdir=/home/container/.tmp,-XX:+UseG1GC" \
+        --resolution "$SCREEN"
+}
+
+if [ "$GAMES" -eq 1 ]; then
+    start_screen || exit 1
+    export DISPLAY=":$SCREEN_D"
+    [ "$SCREEN_D" = 99 ] || say "Virtual screen :$SCREEN_D (:99 was in use)"
+    say "Virtual screen $SCREEN, software OpenGL on $LP_NUM_THREADS threads ($(nproc) cores seen${lim:+, CPU limit $lim})"
+    watch_tunnel "$G" "$URL_FILE" &
+    WATCH=$!
+    cleanup() { kill_tree "$WATCH" "$SCREEN_PID"; rm -f "$URL_FILE"; }
+    trap cleanup EXIT
+    say "Starting Minecraft $MC_VERSION, Fabric loader ${LOADER:-newest} (heap ${mem} MB)"
+    game "$G" "${AUTH[@]}"
+    code=$?
+    say "Minecraft exited ($code)"
+    exit "$code"
+fi
+
+# Several games: each on its own screen with its own link watcher, started 30 s apart (they share the CPU while
+# loading), its console lines marked [k]. One that exits is started again (5 times in a row at most); the panel's
+# Stop stops them all.
+need=$(( GAMES * mem * 2 ))
+[ "$need" -le "${SERVER_MEMORY:-0}" ] || warn "$GAMES games with a ${mem} MB heap each want about $need MB; the server has ${SERVER_MEMORY:-?} MB"
+say "$GAMES games, screens $SCREEN, software OpenGL on $LP_NUM_THREADS threads ($(nproc) cores seen${lim:+, CPU limit $lim}), heap ${mem} MB each"
+STOP_FLAG=/home/container/.tmp/stopping
+rm -f "$STOP_FLAG"
+SCREENS=() WATCHERS=() RUNNERS=()
+cleanup() {
+    kill_tree "${WATCHERS[@]}" "${SCREENS[@]}"
+    for k in $(seq 1 "$GAMES"); do rm -f "$(url_file "$k")"; done
+}
+trap cleanup EXIT
+
+run_game() {  # <k> <screen number>
+    local k=$1 dir tries=0 began code who p
+    dir=$(game_dir "$k")
+    export DISPLAY=":$2"
+    if [ "$k" -eq 1 ]; then set -- "${AUTH[@]}"; who=${aname:-$OFFLINE_NAME}
+    else set -- -u "${NAMES[k]}"; who=${NAMES[k]}; fi
+    sleep $(( (k - 1) * 30 ))
+    while [ ! -f "$STOP_FLAG" ]; do
+        say "[$k] Starting Minecraft $MC_VERSION as $who on screen $DISPLAY (folder ${dir##*/})"
+        began=$SECONDS
+        game "$dir" "$@" 2>&1 | sed -u "s/^/[$k] /"
+        code=${PIPESTATUS[0]}
+        [ -f "$STOP_FLAG" ] && break
+        rm -f "$(url_file "$k")"
+        # The modpack's Crash Assistant outlives the game with a window nobody will close.
+        for p in $(pgrep -f crash_assistant); do [ "$(readlink "/proc/$p/cwd")" = "$dir" ] && kill "$p" 2>/dev/null; done
+        (( SECONDS - began > 600 )) && tries=0
+        tries=$(( tries + 1 ))
+        if [ "$tries" -gt 5 ]; then warn "[$k] Minecraft exited ($code) 5 times in a row; not starting it again"; return "$code"; fi
+        warn "[$k] Minecraft exited ($code); starting it again in 10 s"
+        sleep 10
+    done
+}
+
+for k in $(seq 1 "$GAMES"); do
+    start_screen || { warn "Game $k gets no screen"; continue; }
+    SCREENS+=("$SCREEN_PID")
+    pre="[$k] "
+    watch_tunnel "$(game_dir "$k")" "$(url_file "$k")" "$pre" &
+    WATCHERS+=($!)
+    run_game "$k" "$SCREEN_D" </dev/null &
+    RUNNERS+=($!)
+done
+
+stop_games() {
+    trap '' INT TERM
+    : > "$STOP_FLAG"
+    say "Stopping the games"
+    local p kids=()
+    for p in "${RUNNERS[@]}"; do kids+=($(pgrep -P "$p")); done   # the games, not their runners
+    kill_tree "${kids[@]}"
+    wait "${RUNNERS[@]}" 2>/dev/null
+    exit 0
+}
+trap stop_games INT TERM
+code=0
+for p in "${RUNNERS[@]}"; do wait "$p" || code=$?; done
+say "All games exited"
+exit "$code"
