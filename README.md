@@ -11,6 +11,7 @@ ghcr.io/faboit1/eom:latest
 - `director-start`: the egg's startup: downloads the modpack, mods and packs, picks the player, starts the virtual
   screen(s) and the game(s), and writes each game's MCP link (with its key) to `remote-url.txt`
   (`remote-url-2.txt`, ... with `GAMES` above 1). Keys and links never go to the console.
+  With several games, typing `restart <k>` in the console restarts game k alone (a frozen one is killed after 20 s).
 - `.github/workflows/image.yml`: builds and publishes the image on every change to those two files.
 
 The egg, its full documentation and the MCP Director mod live in the main project, `tools/pterodactyl` and

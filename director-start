@@ -566,10 +566,44 @@ for k in $(seq 1 "$GAMES"); do
     RUNNERS+=($!)
 done
 
+# The panel's console: "restart <k>" ends game k (a stuck one too) and its runner starts it again; the other games
+# keep running. Lines come from the console's input, which the main shell reads in the background (fd 3).
+restart_game() {  # <k>
+    local k=$1 p left jvm=()
+    # Only the game's Java process is stopped: the launcher and the runner's pipeline end with it, so the runner
+    # starts the new game only once the old one is gone (and has let go of its port and screen).
+    for p in $(pgrep -P "${RUNNERS[k-1]}"); do
+        for p in $(tree "$p"); do [ "$(cat "/proc/$p/comm" 2>/dev/null)" = java ] && jvm+=("$p"); done
+    done
+    [ ${#jvm[@]} -gt 0 ] || { warn "Game $k isn't running"; return; }
+    say "Restarting game $k"
+    kill "${jvm[@]}" 2>/dev/null
+    # A game stuck in a deadlock can ignore TERM (its shutdown waits for the stuck thread): KILL it.
+    for _ in $(seq 1 20); do left=0; for p in "${jvm[@]}"; do kill -0 "$p" 2>/dev/null && left=1; done; [ $left = 0 ] && return; sleep 1; done
+    warn "Game $k didn't stop in 20 s; killing it"
+    kill -9 "${jvm[@]}" 2>/dev/null
+}
+console() {
+    local cmd k
+    while read -r cmd k _; do
+        case "$cmd" in
+            restart)
+                if [[ "$k" =~ ^[1-9][0-9]*$ ]] && [ "$k" -le "$GAMES" ]; then restart_game "$k" &
+                else warn "Use: restart <game number, 1 to $GAMES>"; fi ;;
+            help|"") say "Console commands: restart <k> ends game k and starts it again (the others keep running)" ;;
+            *) warn "Unknown command \"$cmd\"; try help" ;;
+        esac
+    done
+}
+exec 3<&0
+console <&3 &
+CONSOLE=$!
+
 stop_games() {
     trap '' INT TERM
     : > "$STOP_FLAG"
     say "Stopping the games"
+    kill "$CONSOLE" 2>/dev/null
     local p kids=()
     for p in "${RUNNERS[@]}"; do kids+=($(pgrep -P "$p")); done   # the games, not their runners
     kill_tree "${kids[@]}"
@@ -579,5 +613,6 @@ stop_games() {
 trap stop_games INT TERM
 code=0
 for p in "${RUNNERS[@]}"; do wait "$p" || code=$?; done
+kill "$CONSOLE" 2>/dev/null
 say "All games exited"
 exit "$code"
