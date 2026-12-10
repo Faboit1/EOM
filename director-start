@@ -591,16 +591,36 @@ for k in $(seq 1 "$GAMES"); do
 done
 
 # The panel's console: "restart <k>" ends game k (a stuck one too) and its runner starts it again; the other games
-# keep running. Lines come from the console's input, which the main shell reads in the background (fd 3).
+# keep running. "dump <k>" writes game k's thread dump. Lines come from the console's input, which the main shell
+# reads in the background (fd 3).
+# The Java processes of game k: the game, and the modpack's Crash Assistant when it runs.
+game_jvms() {  # <k>
+    local p q
+    for p in $(pgrep -P "${RUNNERS[$1-1]}"); do
+        for q in $(tree "$p"); do [ "$(cat "/proc/$q/comm" 2>/dev/null)" = java ] && echo "$q"; done
+    done
+}
+# A thread dump of game k into its logs folder (threads-<UTC time>.txt): it shows what a frozen game waits on. Only
+# the game's own Java is dumped, and never its command line (it can hold the account's sign-in).
+dump_game() {  # <k>
+    local k=$1 p f n=0
+    f="$(game_dir "$k")/logs/threads-$(date -u +%Y%m%d-%H%M%S).txt"
+    for p in $(game_jvms "$k"); do
+        grep -qa 'net.fabricmc.loader' "/proc/$p/cmdline" 2>/dev/null || continue
+        { echo "Game $k, Java process $p, $(date -u '+%F %T') UTC"; timeout 20 jcmd "$p" Thread.print 2>&1 \
+            || echo "(no thread dump: jcmd failed or took over 20 s)"; } >> "$f"
+        n=$((n + 1))
+    done
+    if [ "$n" -gt 0 ]; then say "Thread dump of game $k: ${f#/home/container/}"; else warn "Game $k isn't running"; return 1; fi
+}
 restart_game() {  # <k>
     local k=$1 p left jvm=()
-    # Only the game's Java process is stopped: the launcher and the runner's pipeline end with it, so the runner
-    # starts the new game only once the old one is gone (and has let go of its port and screen).
-    for p in $(pgrep -P "${RUNNERS[k-1]}"); do
-        for p in $(tree "$p"); do [ "$(cat "/proc/$p/comm" 2>/dev/null)" = java ] && jvm+=("$p"); done
-    done
+    jvm=($(game_jvms "$k"))
     [ ${#jvm[@]} -gt 0 ] || { warn "Game $k isn't running"; return; }
+    dump_game "$k"
     say "Restarting game $k"
+    # Only the game's Java processes are stopped: the launcher and the runner's pipeline end with them, so the runner
+    # starts the new game only once the old one is gone (and has let go of its port and screen).
     kill "${jvm[@]}" 2>/dev/null
     # A game stuck in a deadlock can ignore TERM (its shutdown waits for the stuck thread): KILL it.
     for _ in $(seq 1 20); do left=0; for p in "${jvm[@]}"; do kill -0 "$p" 2>/dev/null && left=1; done; [ $left = 0 ] && return; sleep 1; done
@@ -611,10 +631,12 @@ console() {
     local cmd k
     while read -r cmd k _; do
         case "$cmd" in
-            restart)
-                if [[ "$k" =~ ^[1-9][0-9]*$ ]] && [ "$k" -le "$GAMES" ]; then restart_game "$k" &
-                else warn "Use: restart <game number, 1 to $GAMES>"; fi ;;
-            help|"") say "Console commands: restart <k> ends game k and starts it again (the others keep running)" ;;
+            restart|dump)
+                if ! [[ "$k" =~ ^[1-9][0-9]*$ ]] || [ "$k" -gt "$GAMES" ]; then warn "Use: $cmd <game number, 1 to $GAMES>"
+                elif [ "$cmd" = restart ]; then restart_game "$k" &
+                else dump_game "$k" & fi ;;
+            help|"") say "Console commands: restart <k> ends game k and starts it again (the others keep running);" \
+                         "dump <k> writes game k's thread dump to its logs folder (restart <k> writes one first too)" ;;
             *) warn "Unknown command \"$cmd\"; try help" ;;
         esac
     done

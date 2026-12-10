@@ -11,7 +11,8 @@ ghcr.io/faboit1/eom:latest
 - `director-start`: the egg's startup: downloads the modpack, mods and packs, picks the player, starts the virtual
   screen(s) and the game(s), and writes each game's MCP link (with its key) to `remote-url.txt`
   (`remote-url-2.txt`, ... with `GAMES` above 1). Keys and links never go to the console.
-  With several games, typing `restart <k>` in the console restarts game k alone (a frozen one is killed after 20 s).
+  With several games, typing `restart <k>` in the console restarts game k alone (a frozen one is killed after 20 s),
+  after saving its thread dump to `logs/threads-<time>.txt`; `dump <k>` saves one without restarting.
   `SKIP_MODS` (default `fastquit`) leaves modpack mods out; FastQuit could hang a game when it closed a Flashback
   replay. A mod taken off the list comes back on the next start.
 - `.github/workflows/image.yml`: builds and publishes the image on every change to those two files.
