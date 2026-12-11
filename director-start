@@ -508,11 +508,17 @@ if [ -n "$JOIN_SERVER" ]; then
 fi
 # The modpack's Fabric loader version when it names one; otherwise the newest.
 LOADER=$( [ -n "$MODPACK" ] && jq -r '.loader // empty' "$PACK_STATE" 2>/dev/null )
+# With several games the container's process limit (Wings' container_pid_limit, 512 by default) is shared by every
+# thread of every game: four default JVMs plus their software OpenGL threads reach it, and then a game fails with
+# "unable to create native thread" or shows "Out of memory!". So each game gets fewer garbage-collector, compiler and
+# Netty threads; none of them limits the frame rate.
+LEAN=""
+[ "$GAMES" -gt 1 ] && LEAN=",-XX:ParallelGCThreads=2,-XX:ConcGCThreads=1,-XX:CICompilerCount=2,-Dio.netty.eventLoopThreads=2"
 game() {  # <game folder> <sign-in arguments>...: runs Minecraft once
     local dir=$1; shift
     pmc start "fabric:$MC_VERSION${LOADER:+:$LOADER}" --mc-dir "$dir" "$@" "${JOIN[@]}" \
         --jvm "${JAVA_HOME:-/opt/java/openjdk}/bin/java" \
-        --jvm-arg="-Xms512M,-Xmx${mem}M,-Djava.io.tmpdir=/home/container/.tmp,-XX:+UseG1GC" \
+        --jvm-arg="-Xms512M,-Xmx${mem}M,-Djava.io.tmpdir=/home/container/.tmp,-XX:+UseG1GC$LEAN" \
         --resolution "$SCREEN"
 }
 
